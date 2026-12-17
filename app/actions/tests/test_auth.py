@@ -1,12 +1,14 @@
 """Tests for the iTrack settings models and the Authentication action (the portal's connection test)."""
 import uuid
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import httpx
 import pydantic
 import pytest
 import respx
 
+from app import settings
 from app.actions import handlers
 from app.actions.configurations import AuthenticateConfig, PullObservationsConfig
 from app.actions.tests.fake_navixy import BASE_URL, HOST, LOGIN, PASSWORD, FakeNavixy, navixy_error
@@ -16,6 +18,7 @@ from app.services.errors import (
     IntegrationConnectionError,
     IntegrationRateLimitError,
 )
+from app.services.activity_logger import ephemeral_run
 
 AUTH = {"login": LOGIN, "password": PASSWORD}
 
@@ -126,7 +129,9 @@ def test_a_connection_url_with_a_user_name_or_password_is_refused_without_repeat
 
 
 @pytest.mark.parametrize("endpoint", ["https://api.itrack.live:8443", "https://10.0.0.5/api", "https://api.itrack.live/"])
-def test_a_connection_url_with_a_port_a_path_or_an_ip_is_accepted(endpoint):
+def test_a_connection_url_with_a_port_a_path_or_an_ip_is_well_formed(endpoint):
+    """Only the form is checked here. Where it may point (on a draft, no private address) is the runner's outbound
+    URL policy, applied in the connection test: see the draft tests below."""
     assert handlers._base_url(endpoint) == endpoint
 
 
@@ -203,3 +208,103 @@ async def test_an_unknown_time_zone_fails_the_check(api):
     api.settings_answer = httpx.Response(200, json={"success": True, "settings": {"time_zone": "Mars/Olympus"}})
     with pytest.raises(IntegrationBadResponseError):
         await check()
+
+
+# Test Connection on a draft: the Connection URL gets the runner's outbound URL policy
+
+@pytest.fixture
+def draft_run():
+    """Run the handler as the runner does for a draft (ephemeral) integration."""
+    token = ephemeral_run.set(True)
+    yield
+    ephemeral_run.reset(token)
+
+
+@pytest.fixture
+def url_policy_on(mocker):
+    mocker.patch.object(settings, "EPHEMERAL_BASE_URL_BLOCK_PRIVATE_ADDRESSES", True)
+    mocker.patch.object(settings, "EPHEMERAL_BASE_URL_ALLOWLIST", [])
+
+
+def resolve_to(mocker, address):
+    return mocker.patch("app.services.url_policy._resolve_addresses", AsyncMock(return_value=[address]))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("endpoint, address", [("https://10.0.0.5/api", "10.0.0.5"),
+                                               ("https://metadata.internal.example", "169.254.169.254")])
+@pytest.mark.parametrize("base_url", ["", "https://api.itrack.live"])
+async def test_draft_auth_refuses_a_connection_url_on_a_private_address(mocker, draft_run, url_policy_on, endpoint,
+                                                                        address, base_url):
+    """The password is never posted to an internal address, whether the draft's base_url is empty (the runner doesn't
+    check it) or public (the runner's check passes)."""
+    resolve_to(mocker, address)
+    integration = make_integration(endpoint=endpoint)
+    integration.base_url = base_url
+    with respx.mock(assert_all_called=False) as mock:
+        anything = mock.route().mock(return_value=httpx.Response(200, json={"success": True}))
+        result = await check({**AUTH, "endpoint": endpoint}, integration=integration)
+    assert result["valid_credentials"] is False
+    assert "Connection URL" in result["error"] and "private or reserved" in result["error"]
+    assert PASSWORD not in result["error"]
+    assert not anything.called  # the password was never sent
+
+
+@pytest.mark.asyncio
+async def test_draft_auth_refuses_a_connection_url_outside_the_allowlist(mocker, draft_run, url_policy_on):
+    mocker.patch.object(settings, "EPHEMERAL_BASE_URL_ALLOWLIST", ["api.itrack.live"])
+    resolve_to(mocker, "93.184.216.34")
+    with respx.mock(assert_all_called=False) as mock:
+        anything = mock.route().mock(return_value=httpx.Response(200, json={"success": True}))
+        result = await check()
+    assert result["valid_credentials"] is False and "allowlist" in result["error"]
+    assert not anything.called
+
+
+@pytest.mark.asyncio
+async def test_draft_auth_uses_a_connection_url_the_policy_allows(mocker, api, draft_run, url_policy_on):
+    resolver = resolve_to(mocker, "93.184.216.34")
+    assert await check() == {"valid_credentials": True}
+    assert api.logins == 1 and resolver.call_args.args[0] == "itrack.example.test"
+
+
+@pytest.mark.asyncio
+async def test_draft_auth_checks_the_default_connection_url_too(mocker, draft_run, url_policy_on):
+    resolver = resolve_to(mocker, "169.254.169.254")
+    with respx.mock(assert_all_called=False) as mock:
+        anything = mock.route().mock(return_value=httpx.Response(200, json={"success": True}))
+        result = await check(AUTH)
+    assert result["valid_credentials"] is False and not anything.called
+    assert resolver.call_args.args[0] == "api.itrack.live"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("policy_on, is_draft", [(False, True), (True, False)])
+async def test_connection_url_is_not_checked_when_the_runner_would_not_check_a_base_url(mocker, api, policy_on,
+                                                                                        is_draft):
+    mocker.patch.object(settings, "EPHEMERAL_BASE_URL_BLOCK_PRIVATE_ADDRESSES", policy_on)
+    resolver = resolve_to(mocker, "169.254.169.254")
+    token = ephemeral_run.set(is_draft)
+    try:
+        result = await check()
+    finally:
+        ephemeral_run.reset(token)
+    assert result == {"valid_credentials": True}
+    assert not resolver.called
+
+
+@pytest.mark.asyncio
+async def test_draft_test_connection_through_the_runner_refuses_a_private_connection_url(mocker, url_policy_on):
+    """End to end through the runner's draft path, so a template change in how the draft flag reaches the action is
+    caught."""
+    from app.api_schemas import IntegrationState
+    from app.services import action_runner
+    resolve_to(mocker, "10.0.0.5")
+    mocker.patch.object(action_runner, "publish_event", AsyncMock())
+    draft = IntegrationState(type_value="itrack", configurations=[
+        {"action_value": "auth", "data": {**AUTH, "endpoint": "https://10.0.0.5/api"}}])
+    with respx.mock(assert_all_called=False) as mock:
+        anything = mock.route().mock(return_value=httpx.Response(200, json={"success": True}))
+        result = await action_runner.execute_action(integration_id=None, action_id="auth", integration_state=draft)
+    assert result["valid_credentials"] is False and "private or reserved" in result["error"]
+    assert not anything.called
