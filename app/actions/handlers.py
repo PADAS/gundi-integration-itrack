@@ -25,6 +25,7 @@ from zoneinfo import ZoneInfo
 import httpx
 import pydantic
 import stamina
+from gundi_client_v2.errors import AuthenticationError
 from gundi_core.events import LogLevel
 from gundi_core.schemas.v2 import Integration
 
@@ -112,7 +113,8 @@ PULL_OBSERVATIONS_ACTION_ID = "pull_observations"
 #   "tracker:<id>"            {"read_to": <epoch s up to which the tracker was read and its points answered>,
 #                             "sent": [<epoch s of points sent at or after read_to - READ_OVERLAP_SECONDS>]} and,
 #                             while the tracker fails, "failures": <runs in a row>, "failing_since": <epoch s>,
-#                             "last_error": <text>
+#                             "last_error": <text>, and while Gundi refuses its one new point on its own,
+#                             "refused": {"at": <epoch s of the point>, "runs": <runs it was refused in>}
 #   RUN_LOCK_SOURCE_ID        held while a pull runs, so a slow run is never overlapped by the next one
 #   RESUME_SOURCE_ID          {"tracker": <id>}: the first tracker a run didn't finish
 #   PAUSE_SOURCE_ID           {"until": <epoch s>, "reason": <text>}: no run calls iTrack before then
@@ -189,9 +191,16 @@ RUN_LOCK_RELEASE_SECONDS = 45
 
 # Gundi statuses that reject the observations sent rather than the integration. A rejected request is split in
 # halves and sent again, so only the observations Gundi refuses are rejected. One refused on its own is skipped and
-# counted when Gundi accepted others of its batch; when Gundi refuses every point of a batch, the fault is likely
-# Gundi's, so nothing is skipped and the run ends with Gundi's error (as Wells Fargo).
+# counted when Gundi accepted others of its batch (a batch holds one tracker's points). When Gundi refuses every point
+# of a batch, the fault may be Gundi's, so nothing is skipped: the tracker fails this run and its points are sent
+# again. A failed login to Gundi (its token endpoint) is never a refusal, whatever its status.
 GUNDI_REJECTED_DATA_STATUSES = frozenset({400, 413, 422})
+# A tracker's only new point that Gundi refuses on its own is skipped once it has been refused in this many runs, the
+# last one a run in which Gundi accepted other points, so a parked tracker isn't held back for good. Until then the
+# tracker fails, and the point is sent again; with the tracker's next point, in the same batch, Gundi's answer shows
+# whether the refusal is about the point. Other trackers' points accepted earlier never skip it on their own: a
+# problem with one tracker's observations would then lose its points one run at a time.
+LONE_REFUSAL_RUNS_BEFORE_SKIP = 3
 GUNDI_SPLIT_REQUESTS_PER_RUN = 50
 
 # Why a point is not sent, as counted in the run's result.
@@ -627,7 +636,9 @@ class _ObservationsPuller:
             # Cut off at the hard stop: not known to be accepted, so it is sent again next run.
             raise _SendTimeUp() from None
         except Exception as e:
-            if source_status_code(e) not in GUNDI_REJECTED_DATA_STATUSES:
+            # Gundi's token endpoint answers a failed login with its own status (a 400 among them): that's no
+            # verdict on the points.
+            if isinstance(e, AuthenticationError) or source_status_code(e) not in GUNDI_REJECTED_DATA_STATUSES:
                 raise
             if len(chunk) == 1:
                 refused.append((chunk[0][0], e))
@@ -648,40 +659,59 @@ class _ObservationsPuller:
         """Send the points in batches, marking each sent (in `sent` and the saved state) once Gundi has answered it;
         False if send-by came first.
 
-        A point Gundi refuses on its own is skipped (marked sent) only when Gundi accepted others: of the same batch,
-        or, for a batch of one, anything else this run. Then the refusal is about that point's data. When Gundi
-        refuses every point of a batch, nothing is skipped: the fault is likely Gundi's (its configuration, say), so
-        the tracker fails for this run (_GundiRefused), and its points are read and sent again next run. Each tracker
-        sends its own batches, and a parked tracker often has one new point a run, so a batch of one is common.
+        A point Gundi refuses on its own is skipped (marked sent) when Gundi accepted other points of the same batch,
+        which are the tracker's own: then the refusal is about that point's data. When Gundi refuses every point of a
+        batch, nothing is skipped: the fault may be Gundi's (its configuration, say), so the tracker fails for this run
+        (_GundiRefused), and its points are read and sent again next run. A parked tracker often has one new point a
+        run, so a batch of one is common: see _skip_lone_refusal.
         """
         for start in range(0, len(points), OBSERVATIONS_BATCH_SIZE):
             batch = [(point, _observation(tracker, point, self.config.subject_type))
                      for point in points[start:start + OBSERVATIONS_BATCH_SIZE]]
             accepted: List[Point] = []
             refused: List[Tuple[Point, Exception]] = []
+            skip = False
             try:
                 await self._post(batch, accepted, refused)
-                if refused and not self._refusal_is_the_datas(accepted, batch):
-                    raise _GundiRefused(refused[-1][1])
+                if refused:
+                    skip = bool(accepted) or (len(batch) == 1 and self._skip_lone_refusal(batch[0][0], state))
+                    if not skip:
+                        raise _GundiRefused(refused[-1][1])
             except _SendTimeUp:
                 return False
             finally:
                 answered = list(accepted)
-                if refused and self._refusal_is_the_datas(accepted, batch):
+                if skip:
                     self.rejected += len(refused)
                     logger.warning("Gundi refused %s points of tracker %s; skipped (%s; integration %s)",
                                    len(refused), self.label(tracker), refused[-1][1], self.integration_id)
                     answered += [point for point, _ in refused]
                 if answered:
-                    sent.update(point.timestamp_ms // 1000 for point in answered)
+                    times = {point.timestamp_ms // 1000 for point in answered}
+                    sent.update(times)
                     state["sent"] = sorted(sent)
+                    if isinstance(state.get("refused"), dict) and state["refused"].get("at") in times:
+                        state.pop("refused")  # answered: accepted, or skipped
                     await self._save_state(tracker, state)
         return True
 
-    def _refusal_is_the_datas(self, accepted: List[Point], batch: list) -> bool:
-        """Whether Gundi's refusal of a batch's points is about their data: it accepted others of the batch, or, for
-        a batch of one, others this run (counted in self.sent)."""
-        return bool(accepted) or (len(batch) == 1 and self.sent > 0)
+    def _skip_lone_refusal(self, point: Point, state: dict) -> bool:
+        """Whether to skip a tracker's only new point, which Gundi refused on its own, counting the refusal in the
+        tracker's state (saved when the tracker fails).
+
+        Skipped once Gundi has refused it in LONE_REFUSAL_RUNS_BEFORE_SKIP runs and accepted other points in this one,
+        so the refusals aren't Gundi refusing everything. Points of other trackers accepted this run are no proof on
+        their own (Chris's review of PR #1): the refusal may be about this tracker's observations, which a fix would
+        let through.
+        """
+        at = point.timestamp_ms // 1000
+        held = state.get("refused")
+        runs = held.get("runs") if isinstance(held, dict) and held.get("at") == at else None
+        runs = (runs if isinstance(runs, int) and not isinstance(runs, bool) and runs > 0 else 0) + 1
+        if runs >= LONE_REFUSAL_RUNS_BEFORE_SKIP and self.sent > 0:
+            return True
+        state["refused"] = {"at": at, "runs": runs}
+        return False
 
     # Reading
 

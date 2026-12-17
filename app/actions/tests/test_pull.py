@@ -12,7 +12,7 @@ import httpx
 import pytest
 import respx
 import stamina
-from gundi_client_v2.errors import GundiAPIError
+from gundi_client_v2.errors import AuthenticationError, GundiAPIError
 
 from app.actions import handlers
 from app.actions.configurations import PullObservationsConfig
@@ -871,25 +871,152 @@ async def test_a_tracker_whose_refusals_outlast_the_split_budget_fails_alone(api
     assert result["trackers_skipped"] == 1 and sent_times(sent, "4712")
 
 
+def refuse_point(at):
+    """Gundi refusing the observation recorded at `at` (epoch s) whenever it is sent, and accepting the rest."""
+    async def gundi(observations, integration_id):
+        if any(o["recorded_at"] == iso(at) for o in observations):
+            raise gundi_error(422)
+        return {}
+    return gundi
+
+
 @pytest.mark.asyncio
-async def test_a_lone_point_gundi_refuses_is_skipped_when_gundi_accepts_others(api, state, sent, integration):
+@pytest.mark.parametrize("order", [(4711, 4712), (4712, 4711)])
+async def test_a_lone_refused_point_isnt_skipped_because_another_tracker_was_accepted(api, state, sent, integration,
+                                                                                     order):
+    """Chris's review of PR #1 (P2): another tracker's accepted points are no proof the refusal is about this point,
+    and the outcome must not depend on which tracker runs first."""
+    bad = NOW_S - 5 * MINUTE
+    for tracker_id in order:
+        api.add_tracker(tracker_id)
+    api.add_point(4711, NOW_S - 4 * MINUTE)
+    api.add_point(4712, bad)
+    await read_up_to(state, integration, 4711, 4712)
+    sent.side_effect = refuse_point(bad)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(handlers, "TRACKER_CONCURRENCY", 1)
+        result = await pull(integration)
+
+    assert result["observations_rejected"] == 0 and result["trackers_skipped"] == 1
+    saved = state.tracker(integration, 4712)
+    assert (saved["sent"], saved["read_to"], saved["failures"]) == ([], NOW_S - 10 * MINUTE, 1)
+    assert saved["refused"] == {"at": bad, "runs": 1}
+
+
+@pytest.mark.asyncio
+async def test_a_lone_refused_point_is_skipped_after_enough_runs_in_which_gundi_accepts_others(api, state, sent,
+                                                                                            integration):
+    """A parked tracker isn't held back for good: its one point is skipped on the run that brings its refusals to
+    LONE_REFUSAL_RUNS_BEFORE_SKIP, as Gundi accepts other points in it."""
+    bad = NOW_S - 5 * MINUTE
     for tracker_id in (4711, 4712):
         api.add_tracker(tracker_id)
-        api.add_point(tracker_id, NOW_S - 5 * MINUTE)
+    api.add_point(4712, bad)
     await read_up_to(state, integration, 4711, 4712)
+    sent.side_effect = refuse_point(bad)
+
+    for run in range(1, handlers.LONE_REFUSAL_RUNS_BEFORE_SKIP + 1):
+        api.add_point(4711, api.now - MINUTE)  # Gundi accepts something every run
+        result = await pull(integration)
+        saved = state.tracker(integration, 4712)
+        if run < handlers.LONE_REFUSAL_RUNS_BEFORE_SKIP:
+            assert saved["sent"] == [] and saved["refused"] == {"at": bad, "runs": run}
+            assert result["observations_rejected"] == 0
+        api.now += 10 * MINUTE
+
+    assert result["observations_rejected"] == 1
+    assert bad in saved["sent"] and saved["read_to"] > bad
+    assert not {"refused", "failures"} & set(saved)
+
+
+@pytest.mark.asyncio
+async def test_a_lone_refused_point_is_skipped_when_gundi_accepts_its_trackers_next_point(api, state, sent,
+                                                                                      integration):
+    bad = NOW_S - 5 * MINUTE
+    api.add_tracker(4712)
+    api.add_point(4712, bad)
+    await read_up_to(state, integration, 4712)
+    sent.side_effect = refuse_point(bad)
+    with pytest.raises(IntegrationError):
+        await pull(integration)
+    assert state.tracker(integration, 4712)["refused"]["runs"] == 1
+
+    api.now += 10 * MINUTE
+    api.add_point(4712, api.now - MINUTE)  # sent in the same batch: Gundi accepts it and refuses the other
+    result = await pull(integration)
+
+    saved = state.tracker(integration, 4712)
+    assert result["observations_rejected"] == 1 and result["observations_sent"] == 1
+    assert bad in saved["sent"] and "refused" not in saved
+
+
+@pytest.mark.asyncio
+async def test_a_lone_refused_point_isnt_skipped_while_gundi_accepts_nothing(api, state, sent, integration):
+    bad = NOW_S - 5 * MINUTE
+    api.add_tracker(4712)
+    api.add_point(4712, bad)
+    await read_up_to(state, integration, 4712)
+    sent.side_effect = refuse_point(bad)
+
+    for _ in range(handlers.LONE_REFUSAL_RUNS_BEFORE_SKIP + 2):
+        with pytest.raises(IntegrationError):
+            await pull(integration)
+        api.now += 10 * MINUTE
+
+    saved = state.tracker(integration, 4712)
+    assert saved["sent"] == [] and saved["read_to"] == NOW_S - 10 * MINUTE
+
+    sent.reset_mock(side_effect=True)  # Gundi takes it after all
+    sent.return_value = {}
+    await pull(integration)
+    saved = state.tracker(integration, 4712)
+    assert sent_times(sent) == [iso(bad)] and saved["read_to"] > bad and "refused" not in saved
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("damaged", [None, "x", {"at": "x", "runs": 9}, {"runs": True}, {"at": None, "runs": -3}])
+async def test_a_damaged_refusal_count_starts_again(api, state, sent, integration, damaged):
+    bad = NOW_S - 5 * MINUTE
+    for tracker_id in (4711, 4712):
+        api.add_tracker(tracker_id)
+    api.add_point(4711, NOW_S - 4 * MINUTE)
+    api.add_point(4712, bad)
+    await read_up_to(state, integration, 4711, 4712)
+    await state.set_tracker(integration, 4712, read_to=NOW_S - 10 * MINUTE, sent=[], refused=damaged)
+    sent.side_effect = refuse_point(bad)
+
+    result = await pull(integration)
+
+    assert result["observations_rejected"] == 0
+    assert state.tracker(integration, 4712)["refused"] == {"at": bad, "runs": 1}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [400, 422])
+async def test_a_gundi_login_failure_isnt_taken_for_a_refusal(api, state, sent, integration, status):
+    """Gundi's token endpoint answers a failed login with its own status: that's no verdict on the points, so none
+    is skipped, even a lone one after another tracker's were accepted."""
+    for tracker_id in (4711, 4712):
+        api.add_tracker(tracker_id)
+    api.add_point(4711, NOW_S - 4 * MINUTE)
+    api.add_point(4712, NOW_S - 5 * MINUTE)
+    await read_up_to(state, integration, 4711, 4712)
+    await state.set_tracker(integration, 4712, read_to=NOW_S - 10 * MINUTE, sent=[],
+                            refused={"at": NOW_S - 5 * MINUTE, "runs": handlers.LONE_REFUSAL_RUNS_BEFORE_SKIP})
 
     async def gundi(observations, integration_id):
         if observations[0]["source"] == "4712":
-            raise gundi_error(422)
+            raise AuthenticationError("Keycloak said no", status_code=status)
         return {}
     sent.side_effect = gundi
 
     with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(handlers, "TRACKER_CONCURRENCY", 1)  # 4711 first, so Gundi has accepted a point this run
-        result = await pull(integration)
+        patch.setattr(handlers, "TRACKER_CONCURRENCY", 1)
+        with pytest.raises(AuthenticationError):
+            await pull(integration)
 
-    assert result["observations_rejected"] == 1
-    assert state.tracker(integration, 4712)["sent"] == [NOW_S - 5 * MINUTE]
+    assert state.tracker(integration, 4712)["sent"] == []
 
 
 @pytest.mark.asyncio
